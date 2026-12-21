@@ -58,9 +58,15 @@ final class Exporter {
 
     private let fm = FileManager.default
     private var summary = ExportSummary()
-    private var usedAttachmentNames = Set<String>()
+    /// Noms déjà pris dans chaque dossier `_attachments` (un par bloc-notes).
+    private var usedAttachmentNames: [String: Set<String>] = [:]
     private var usedNamesByDir: [String: Set<String>] = [:]
-    private var attachmentsDir: URL { options.destination.appendingPathComponent("_attachments", isDirectory: true) }
+    /// `_attachments` est dans le dossier du bloc-notes : Destination/Bloc-notes/_attachments.
+    private func attachmentsDir(notebook: String) -> URL {
+        options.destination
+            .appendingPathComponent(FileNames.sanitize(notebook), isDirectory: true)
+            .appendingPathComponent("_attachments", isDirectory: true)
+    }
 
     func run(_ jobs: [ExportJob]) async -> ExportSummary {
         summary = ExportSummary()
@@ -167,7 +173,9 @@ final class Exporter {
         // Images et fichiers joints, téléchargés avant la conversion.
         var saved: [String: String] = [:]
         var index = 0
-        let toRoot = String(repeating: "../", count: depth)
+        // Lien relatif depuis le dossier de la page jusqu'au dossier du bloc-notes (path[0]).
+        let toNotebook = String(repeating: "../", count: max(0, depth - 1))
+        let attachments = attachmentsDir(notebook: path.first ?? "")
         for ref in OneNoteHTML.resources(in: root) where saved[ref.url] == nil {
             if cancel.isCancelled { break }
             let data: Data
@@ -186,8 +194,8 @@ final class Exporter {
             }
             do {
                 index += 1
-                let name = try writeAttachment(data, ref: ref, fallbackBase: "\(base)-\(index)")
-                saved[ref.url] = toRoot + "_attachments/" + FileNames.urlEncode(name)
+                let name = try writeAttachment(data, ref: ref, fallbackBase: "\(base)-\(index)", in: attachments)
+                saved[ref.url] = toNotebook + "_attachments/" + FileNames.urlEncode(name)
                 summary.attachments += 1
             } catch {
                 log("   ⚠️ \(title) : \(ref.name ?? "image") non enregistré(e) (\(error.localizedDescription))")
@@ -214,7 +222,7 @@ final class Exporter {
 
     // MARK: Pièces jointes
 
-    private func writeAttachment(_ data: Data, ref: ResourceRef, fallbackBase: String) throws -> String {
+    private func writeAttachment(_ data: Data, ref: ResourceRef, fallbackBase: String, in dir: URL) throws -> String {
         var base = fallbackBase
         var ext = UTType(mimeType: ref.mime)?.preferredFilenameExtension
             ?? String(ref.mime.split(separator: "/").last ?? "bin")
@@ -223,9 +231,11 @@ final class Exporter {
             base = FileNames.sanitize(o.deletingPathExtension)
             if !o.pathExtension.isEmpty { ext = o.pathExtension }
         }
-        try fm.createDirectory(at: attachmentsDir, withIntermediateDirectories: true)
-        let name = FileNames.unique(base, used: &usedAttachmentNames, suffix: "." + ext) + "." + ext
-        try data.write(to: attachmentsDir.appendingPathComponent(name))
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        var used = usedAttachmentNames[dir.path] ?? []
+        let name = FileNames.unique(base, used: &used, suffix: "." + ext) + "." + ext
+        usedAttachmentNames[dir.path] = used
+        try data.write(to: dir.appendingPathComponent(name))
         return name
     }
 

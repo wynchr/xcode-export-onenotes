@@ -31,19 +31,18 @@ Si la connexion affiche « approbation de l'administrateur requise », votre org
 
 ```
 Destination/
-├── _attachments/                      ← toutes les images et pièces jointes
-│   ├── Réunion projet-1.png
-│   └── Compte rendu.pdf
 └── Mon carnet/                        ← bloc-notes
+    ├── _attachments/                  ← images et pièces jointes de ce bloc-notes
+    │   ├── Réunion projet-1.png
+    │   └── Compte rendu.pdf
     └── 2.DOMAINES/                    ← groupes de sections, sur autant de niveaux qu'il y en a
-        └── ADMINISTRATION/
-            └── Banque/                ← section
-                ├── Autre page.md      ← page sans sous-page : un fichier
-                └── Réunion projet/    ← page avec sous-pages : un dossier
-                    ├── Réunion projet.md   ← son propre contenu (si elle en a)
-                    ├── Suivi.md
-                    └── Budget/        ← sous-page qui a elle-même des sous-pages
-                        └── Détail.md
+        └── ADMINISTRATION/            ← section
+            ├── Autre page.md          ← page sans sous-page : un fichier
+            └── Réunion projet/        ← page avec sous-pages : un dossier
+                ├── Réunion projet.md  ← son propre contenu (si elle en a)
+                ├── Suivi.md
+                └── Budget/            ← sous-page qui a elle-même des sous-pages
+                    └── Détail.md
 ```
 
 ```yaml
@@ -66,8 +65,8 @@ tags:
 - **Code** : texte en Consolas ou Courier, en `code` ou en bloc ```.
 - **Autres contenus** : titres, listes imbriquées, tableaux, liens.
 - **Vidéos intégrées** : lien vers la vidéo d'origine.
-- **Images** : en pleine résolution, dans `_attachments`.
-- **Fichiers joints** (PDF, Word…) : dans `_attachments`, avec un lien `📎` dans la page.
+- **Images** : en pleine résolution, dans le dossier `_attachments` du bloc-notes.
+- **Fichiers joints** (PDF, Word…) : dans ce même `_attachments`, avec un lien `📎` dans la page.
 - **Pages et sous-pages** : une page sans sous-page devient un fichier `.md`. Une page qui a des sous-pages devient un dossier ; son propre contenu, s'il y en a, va dans un fichier du même nom à l'intérieur (`Réunion projet/Réunion projet.md`).
 - **Sauvegardes** : les blocs-notes, groupes et sections dont le nom se termine par `.onebak` ne sont pas proposés.
 - **Ordre du texte** : OneNote place ses blocs de texte librement sur la page ; ils sont remis dans l'ordre de lecture, de haut en bas puis de gauche à droite.
