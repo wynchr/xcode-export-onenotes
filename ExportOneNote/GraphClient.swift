@@ -19,9 +19,32 @@ struct OneNotePage: Decodable {
     /// 0 pour une page, 1 ou 2 pour une sous-page (avec `pagelevel=true`).
     let level: Int?
     let order: Int?
+    let links: PageLinks?
+
+    struct PageLinks: Decodable {
+        let oneNoteClientUrl: Href?
+        struct Href: Decodable { let href: String? }
+    }
+
+    /// GUID de la page dans OneNote (« page-id={…} » du lien client), utilisé par les liens entre pages.
+    var pageGUID: String? { OneNoteLink.pageGUID(in: links?.oneNoteClientUrl?.href ?? "") }
 
     var created: Date? { GraphDate.parse(createdDateTime) }
     var modified: Date? { GraphDate.parse(lastModifiedDateTime) }
+}
+
+enum OneNoteLink {
+    /// « …&page-id={EDF6B6C8-…}&… » ou « …&page-id=edf6b6c8-…&… » → « EDF6B6C8-… », ou `nil`.
+    static func pageGUID(in url: String) -> String? {
+        let decoded = url.removingPercentEncoding ?? url
+        // Les liens écrits dans les pages ont « page-id={GUID} », ceux de Graph « page-id=guid ».
+        guard let r = decoded.range(of: "page-id=", options: .caseInsensitive) else { return nil }
+        let guid = decoded[r.upperBound...]
+            .drop { $0 == "{" }
+            .prefix { $0.isHexDigit || $0 == "-" }
+            .uppercased()
+        return guid.count >= 32 ? guid : nil
+    }
 }
 
 enum GraphDate {

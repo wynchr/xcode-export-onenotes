@@ -470,7 +470,9 @@ struct OneNoteMarkdown {
     /// Retire espaces et sauts de ligne en début et fin, et fusionne `**a****b**`.
     private func clean(_ s: String) -> String {
         let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: Self.br))
+        // Pas d'espaces autour d'un saut de ligne (images séparées par <br> notamment).
         return s.trimmingCharacters(in: trimSet)
+            .replacingOccurrences(of: "[ \t]*\u{E000}[ \t]*", with: Self.br, options: .regularExpression)
             .replacingOccurrences(of: "****", with: "")
             .replacingOccurrences(of: "====", with: "")
     }

@@ -69,6 +69,7 @@ tags:
 - **Fichiers joints** (PDF, Word…) : dans ce même `_attachments`, avec un lien `📎` dans la page.
 - **Pages et sous-pages** : une page sans sous-page devient un fichier `.md`. Une page qui a des sous-pages devient un dossier ; son propre contenu, s'il y en a, va dans un fichier du même nom à l'intérieur (`Réunion projet/Réunion projet.md`).
 - **Sauvegardes** : les blocs-notes, groupes et sections dont le nom se termine par `.onebak` ne sont pas proposés.
+- **Liens entre pages** : un lien OneNote vers une autre page devient un lien relatif vers son fichier `.md`, si cette page fait partie du même export. Sinon, il reste un lien `onenote:`, qui ouvre OneNote.
 - **Ordre du texte** : OneNote place ses blocs de texte librement sur la page ; ils sont remis dans l'ordre de lecture, de haut en bas puis de gauche à droite.
 - **Dates** : `created` et `modified` sont en heure locale. Les dates des fichiers sont celles des pages.
 - **Obsidian** : si la destination est dans un coffre Obsidian, `created` et `modified` y sont déclarées comme « Date et heure » dans `.obsidian/types.json`.
@@ -77,7 +78,7 @@ tags:
 
 - **Sections protégées par mot de passe** : l'API ne les lit pas. Elles sont signalées dans le journal.
 - **Encre et dessins manuscrits** : ils ne sont pas exportés, ou seulement sous forme d'image.
-- **Gros volumes** : Microsoft limite le nombre de requêtes, et l'app attend puis réessaie toute seule. Un gros carnet peut prendre plusieurs minutes.
+- **Gros volumes** : l'app lit trois pages à la fois et télécharge leurs images en parallèle. Microsoft limite quand même le débit : l'app attend puis réessaie toute seule. Une section d'une quinzaine de pages et d'une quarantaine d'images prend environ 45 secondes.
 - **Grosses bibliothèques SharePoint** : un carnet rangé dans une bibliothèque de plus de 5 000 éléments OneNote renvoie l'erreur 10008. C'est une limite de l'API Microsoft.
 - **Carnets visibles** : seuls les carnets de votre compte, dans votre OneDrive, sont listés.
 

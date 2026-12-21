@@ -61,6 +61,9 @@ final class Exporter {
     /// Noms déjà pris dans chaque dossier `_attachments` (un par bloc-notes).
     private var usedAttachmentNames: [String: Set<String>] = [:]
     private var usedNamesByDir: [String: Set<String>] = [:]
+    /// Fichier exporté de chaque page (par GUID OneNote), pour les liens entre pages.
+    private var fileByPageGUID: [String: URL] = [:]
+    private var writtenFiles: [URL] = []
     /// `_attachments` est dans le dossier du bloc-notes : Destination/Bloc-notes/_attachments.
     private func attachmentsDir(notebook: String) -> URL {
         options.destination
@@ -72,14 +75,27 @@ final class Exporter {
         summary = ExportSummary()
 
         // 1. Liste des pages de chaque section, pour connaître le total.
+        var listed: [Int: Result<[OneNotePage], Error>] = [:]
+        let graph = self.graph
+        await withTaskGroup(of: (Int, Result<[OneNotePage], Error>).self) { group in
+            var next = 0
+            func addNext() {
+                guard next < jobs.count, !cancel.isCancelled else { return }
+                let i = next, id = jobs[i].sectionID
+                next += 1
+                group.addTask { (i, await Result { try await graph.pages(section: id) }) }
+            }
+            for _ in 0..<4 { addNext() }
+            for await (i, result) in group { listed[i] = result; addNext() }
+        }
         var work: [(ExportJob, [OneNotePage])] = []
-        for job in jobs {
-            if cancel.isCancelled { break }
-            do {
-                work.append((job, try await graph.pages(section: job.sectionID)))
-            } catch {
+        for (i, job) in jobs.enumerated() {
+            switch listed[i] {
+            case .success(let pages): work.append((job, pages))
+            case .failure(let error):
                 log("⚠️ \(job.path.joined(separator: " / ")) : \(error.localizedDescription)")
                 summary.failed += 1
+            case nil: break
             }
         }
         let total = work.reduce(0) { $0 + $1.1.count }
@@ -101,10 +117,23 @@ final class Exporter {
 
             // Une page qui a des sous-pages devient un dossier (sans fichier .md) ;
             // seules les pages du dernier niveau deviennent des fichiers.
+            // Pages lues trois à la fois en avance (contenu et pièces jointes),
+            // puis écrites dans l'ordre. Pas d'avance si les fichiers existants sont gardés.
+            var pending: [Int: Task<Fetched, Error>] = [:]
+            func prefetch(from start: Int) {
+                guard options.overwrite else { return }
+                for i in start..<min(start + 3, pages.count) where pending[i] == nil {
+                    let page = pages[i], title = (page.title ?? "").trimmed
+                    pending[i] = Task { try await self.fetch(page, title: title) }
+                }
+            }
+            defer { pending.values.forEach { $0.cancel() } }
+
             var parents: [(level: Int, name: String)] = []
             for (index, page) in pages.enumerated() {
                 if cancel.isCancelled { break }
                 defer { processed += 1; progress(processed, total) }
+                prefetch(from: index)
 
                 let level = page.level ?? 0
                 while let last = parents.last, last.level >= level { parents.removeLast() }
@@ -124,24 +153,36 @@ final class Exporter {
                 if hasSubpages {
                     fileDir = dir.appendingPathComponent(base, isDirectory: true)
                     fileSubpath.append(base)
-                    var inner = usedNamesByDir[fileDir.path] ?? []
-                    _ = FileNames.unique(base, used: &inner)
-                    usedNamesByDir[fileDir.path] = inner
                     summary.folders += 1
                 }
 
                 let file = fileDir.appendingPathComponent(base + ".md")
                 let shown = (fileSubpath + [base]).joined(separator: "/") + ".md"
                 if !options.overwrite && fm.fileExists(atPath: file.path) {
+                    if let guid = page.pageGUID { fileByPageGUID[guid] = file }
                     summary.skipped += 1
                     continue
                 }
                 do {
                     try fm.createDirectory(at: fileDir, withIntermediateDirectories: true)
-                    let written = try await export(page, title: title, base: base, to: file,
+                    let fetched: Fetched
+                    if let task = pending.removeValue(forKey: index) {
+                        fetched = try await task.value
+                    } else {
+                        fetched = try await fetch(page, title: title)
+                    }
+                    let written = try write(fetched, page: page, title: title, base: base, to: file,
                                                    depth: job.path.count + fileSubpath.count, path: job.path,
                                                    skipIfEmpty: hasSubpages)
                     if written {
+                        if hasSubpages {
+                            // Une sous-page du même nom prendra « (2) ».
+                            var inner = usedNamesByDir[fileDir.path] ?? []
+                            _ = FileNames.unique(base, used: &inner)
+                            usedNamesByDir[fileDir.path] = inner
+                        }
+                        if let guid = page.pageGUID { fileByPageGUID[guid] = file }
+                        writtenFiles.append(file)
                         summary.written += 1
                         log("   ✓ " + shown)
                     } else {
@@ -155,6 +196,7 @@ final class Exporter {
         }
 
         if cancel.isCancelled { log("⏹ Export annulé.") }
+        relinkPages()
         if options.frontMatter {
             switch ObsidianVault.declareDateProperties(near: options.destination) {
             case .updated(let file): log("🗓 Obsidian : created et modified déclarées comme dates dans \(file.path)")
@@ -166,32 +208,32 @@ final class Exporter {
         return summary
     }
 
-    private func export(_ page: OneNotePage, title: String, base: String, to file: URL,
-                        depth: Int, path: [String], skipIfEmpty: Bool = false) async throws -> Bool {
-        let root = HTMLParser.parse(try await graph.content(page: page.id))
+    /// Contenu d'une page et ses images et fichiers joints, téléchargés.
+    struct Fetched {
+        let html: String
+        let refs: [ResourceRef]
+        let data: [Int: Data]
+    }
 
-        // Images et fichiers joints, téléchargés avant la conversion.
+    private func fetch(_ page: OneNotePage, title: String) async throws -> Fetched {
+        let html = try await graph.content(page: page.id)
+        var seen = Set<String>()
+        let refs = OneNoteHTML.resources(in: HTMLParser.parse(html)).filter { seen.insert($0.url).inserted }
+        return Fetched(html: html, refs: refs, data: await download(refs, title: title))
+    }
+
+    private func write(_ fetched: Fetched, page: OneNotePage, title: String, base: String, to file: URL,
+                       depth: Int, path: [String], skipIfEmpty: Bool = false) throws -> Bool {
+        let root = HTMLParser.parse(fetched.html)
+
+        // Images et fichiers joints, enregistrés avant la conversion.
         var saved: [String: String] = [:]
         var index = 0
         // Lien relatif depuis le dossier de la page jusqu'au dossier du bloc-notes (path[0]).
         let toNotebook = String(repeating: "../", count: max(0, depth - 1))
         let attachments = attachmentsDir(notebook: path.first ?? "")
-        for ref in OneNoteHTML.resources(in: root) where saved[ref.url] == nil {
-            if cancel.isCancelled { break }
-            let data: Data
-            if ref.url.hasPrefix("data:") {
-                guard let decoded = Self.decodeDataURL(ref.url) else { continue }
-                data = decoded
-            } else if GraphClient.isGraphURL(ref.url) {
-                do {
-                    data = try await graph.resource(ref.url)
-                } catch {
-                    log("   ⚠️ \(title) : \(ref.name ?? "image") non téléchargé(e) (\(error.localizedDescription))")
-                    continue
-                }
-            } else {
-                continue // lien externe, gardé tel quel
-            }
+        for (i, ref) in fetched.refs.enumerated() {
+            guard let data = fetched.data[i] else { continue }
             do {
                 index += 1
                 let name = try writeAttachment(data, ref: ref, fallbackBase: "\(base)-\(index)", in: attachments)
@@ -220,12 +262,96 @@ final class Exporter {
         return true
     }
 
+    // MARK: Liens entre pages
+
+    /// Remplace les liens « onenote:…page-id={…} » par un lien relatif vers le fichier
+    /// exporté de la page visée, quand elle fait partie de l'export. Les autres restent tels quels.
+    private func relinkPages() {
+        guard !fileByPageGUID.isEmpty,
+              let regex = try? NSRegularExpression(pattern: #"\]\((onenote:[^)\s]*)\)"#) else { return }
+        var converted = 0
+        var external = 0
+        for file in writtenFiles {
+            guard let text = try? String(contentsOf: file, encoding: .utf8), text.contains("onenote:") else { continue }
+            let ns = text as NSString
+            var result = ""
+            var last = 0
+            for match in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+                let urlRange = match.range(at: 1)
+                let url = ns.substring(with: urlRange)
+                result += ns.substring(with: NSRange(location: last, length: urlRange.location - last))
+                if let guid = OneNoteLink.pageGUID(in: url), let target = fileByPageGUID[guid] {
+                    result += Self.relativeLink(from: file.deletingLastPathComponent(), to: target)
+                    converted += 1
+                } else {
+                    result += url
+                    external += 1
+                }
+                last = urlRange.location + urlRange.length
+            }
+            result += ns.substring(from: last)
+            if result != text { try? result.write(to: file, atomically: true, encoding: .utf8) }
+        }
+        if converted > 0 { log("🔗 \(converted) lien(s) entre pages converti(s) en liens vers les fichiers exportés") }
+        if external > 0 { log("ℹ️ \(external) lien(s) vers des pages hors de cet export laissé(s) vers OneNote") }
+    }
+
+    /// « ../../Autre section/Page.md », encodé pour Markdown.
+    static func relativeLink(from dir: URL, to file: URL) -> String {
+        // Forme composée (« é » et non « e » + accent) : c'est celle qu'Obsidian compare.
+        let a = dir.standardizedFileURL.pathComponents.map(\.precomposedStringWithCanonicalMapping)
+        let b = file.standardizedFileURL.pathComponents.map(\.precomposedStringWithCanonicalMapping)
+        var common = 0
+        while common < a.count && common < b.count - 1 && a[common] == b[common] { common += 1 }
+        let up = Array(repeating: "..", count: a.count - common)
+        return (up + b[common...].map(FileNames.urlEncode)).joined(separator: "/")
+    }
+
     // MARK: Pièces jointes
+
+    /// Télécharge les ressources de la page, trois à la fois (Graph limite le débit par utilisateur).
+    /// Renvoie les données par position ; les liens externes et les échecs sont absents.
+    private func download(_ refs: [ResourceRef], title: String) async -> [Int: Data] {
+        var result: [Int: Data] = [:]
+        let graph = self.graph
+        let cancel = self.cancel
+        await withTaskGroup(of: (Int, Data?, String?).self) { group in
+            var next = 0
+            func addNext() {
+                guard next < refs.count else { return }
+                let i = next, ref = refs[i]
+                next += 1
+                group.addTask {
+                    if cancel.isCancelled { return (i, nil, nil) }
+                    if ref.url.hasPrefix("data:") { return (i, Self.decodeDataURL(ref.url), nil) }
+                    guard GraphClient.isGraphURL(ref.url) else { return (i, nil, nil) } // lien externe, gardé tel quel
+                    do { return (i, try await graph.resource(ref.url), nil) }
+                    catch { return (i, nil, error.localizedDescription) }
+                }
+            }
+            for _ in 0..<3 { addNext() }
+            for await (i, data, error) in group {
+                if let data { result[i] = data }
+                if let error { log("   ⚠️ \(title) : \(refs[i].name ?? "image") non téléchargé(e) (\(error))") }
+                addNext()
+            }
+        }
+        return result
+    }
 
     private func writeAttachment(_ data: Data, ref: ResourceRef, fallbackBase: String, in dir: URL) throws -> String {
         var base = fallbackBase
-        var ext = UTType(mimeType: ref.mime)?.preferredFilenameExtension
+        // OneNote annonce parfois un type faux (un PDF imprimé dans la page arrive
+        // en « application/x-msmetafile ») : le contenu du fichier fait foi.
+        var ext = Self.sniffExtension(data)
+            ?? UTType(mimeType: ref.mime)?.preferredFilenameExtension
             ?? String(ref.mime.split(separator: "/").last ?? "bin")
+        // « Facture.pdf-1.pdf » → « Facture-1.pdf ».
+        let suffix = "." + ext.lowercased()
+        if ref.name == nil, let dash = base.range(of: "-", options: .backwards),
+           base[..<dash.lowerBound].lowercased().hasSuffix(suffix) {
+            base = String(base[..<dash.lowerBound].dropLast(suffix.count)) + String(base[dash.lowerBound...])
+        }
         if let original = ref.name, !original.isEmpty {
             let o = original as NSString
             base = FileNames.sanitize(o.deletingPathExtension)
@@ -237,6 +363,18 @@ final class Exporter {
         usedAttachmentNames[dir.path] = used
         try data.write(to: dir.appendingPathComponent(name))
         return name
+    }
+
+    private static func sniffExtension(_ data: Data) -> String? {
+        let b = [UInt8](data.prefix(48))
+        func starts(_ sig: [UInt8]) -> Bool { b.count >= sig.count && Array(b[0..<sig.count]) == sig }
+        if starts([0x25, 0x50, 0x44, 0x46]) { return "pdf" }                // %PDF
+        if starts([0xFF, 0xD8, 0xFF]) { return "jpg" }
+        if starts([0x89, 0x50, 0x4E, 0x47]) { return "png" }
+        if starts([0x47, 0x49, 0x46, 0x38]) { return "gif" }
+        if b.count >= 12, starts([0x52, 0x49, 0x46, 0x46]), Array(b[8..<12]) == [0x57, 0x45, 0x42, 0x50] { return "webp" }
+        if b.count >= 44, Array(b[40..<44]) == [0x20, 0x45, 0x4D, 0x46] { return "emf" } // « EMF »
+        return nil
     }
 
     private static func decodeDataURL(_ url: String) -> Data? {
