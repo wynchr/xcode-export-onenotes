@@ -91,12 +91,20 @@ final class GraphClient: @unchecked Sendable {
     static let base = "https://graph.microsoft.com/v1.0"
     let auth: MicrosoftAuth
     private let session: URLSession
+    private let gate: RequestGate
 
-    init(auth: MicrosoftAuth) {
+    /// Consultée pendant les attentes, qui peuvent être longues : permet d'annuler l'export.
+    var isCancelled: () -> Bool = { false }
+    /// Appelée quand il faut attendre à cause de la limite de Microsoft, avec l'heure de reprise.
+    var onWait: (Date) -> Void = { _ in }
+    private let lock = NSLock()
+    private var announced = Date.distantPast
+
+    init(auth: MicrosoftAuth, configuration: URLSessionConfiguration = .default, gate: RequestGate = .shared) {
         self.auth = auth
-        let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 120
-        session = URLSession(configuration: config)
+        self.gate = gate
+        configuration.timeoutIntervalForRequest = 120
+        session = URLSession(configuration: configuration)
     }
 
     /// Nom affiché du compte connecté.
@@ -182,38 +190,79 @@ final class GraphClient: @unchecked Sendable {
         return items
     }
 
-    /// GET authentifié, avec nouvelles tentatives sur limitation de débit (429) et erreurs passagères.
+    /// GET authentifié, au rythme permis par Microsoft. Un refus pour débit (429) n'est jamais
+    /// un échec : on attend, puis on redemande. Les autres erreurs passagères ont cinq essais.
     private func get(_ address: String) async throws -> Data {
         guard Self.isGraphURL(address),
               let url = URL(string: address)
                 ?? address.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed).flatMap(URL.init(string:))
         else { throw GraphError.invalidURL(address) }
 
-        var attempt = 0
+        var failures = 0
         while true {
-            attempt += 1
             var request = URLRequest(url: url)
-            request.setValue("Bearer " + (try await auth.token()), forHTTPHeaderField: "Authorization")
+            try await waitForTurn()
             let data: Data
             let response: URLResponse
             do {
+                request.setValue("Bearer " + (try await auth.token()), forHTTPHeaderField: "Authorization")
                 (data, response) = try await session.data(for: request)
+                await gate.leave()
             } catch {
-                if attempt < 4 { try await Task.sleep(nanoseconds: UInt64(attempt) * 2_000_000_000); continue }
-                throw error
+                await gate.leave()
+                failures += 1
+                guard error is URLError, failures < 5 else { throw error }
+                try await pause(until: Date().addingTimeInterval(Double(failures) * 2))
+                continue
             }
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            if (200..<300).contains(status) { return data }
-
-            let retryable = status == 429 || status == 502 || status == 503 || status == 504
-            if retryable && attempt < 6 {
-                let header = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After")
-                let wait = header.flatMap(Double.init) ?? Double(min(60, 5 * attempt))
-                try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            let http = response as? HTTPURLResponse
+            let status = http?.statusCode ?? 0
+            if (200..<300).contains(status) {
+                await gate.accepted()
+                return data
+            }
+            let retryAfter = http?.value(forHTTPHeaderField: "Retry-After").flatMap(Double.init)
+            if status == 429 {
+                await gate.refused(retryAfter: retryAfter)
+                continue
+            }
+            failures += 1
+            if [502, 503, 504].contains(status) && failures < 5 {
+                try await pause(until: Date().addingTimeInterval(retryAfter ?? Double(5 * failures)))
                 continue
             }
             throw GraphError.http(status, Self.message(from: data))
         }
+    }
+
+    private func waitForTurn() async throws {
+        while true {
+            if isCancelled() { throw CancellationError() }
+            switch await gate.enter() {
+            case .go: return
+            case .wait(let date):
+                if date.timeIntervalSinceNow > 10 { announce(date) }
+                // Par tranches d'une seconde au plus, pour réagir vite à une annulation.
+                try await Task.sleep(nanoseconds: UInt64(max(0.05, min(1, date.timeIntervalSinceNow)) * 1_000_000_000))
+            }
+        }
+    }
+
+    private func pause(until date: Date) async throws {
+        while date.timeIntervalSinceNow > 0 {
+            if isCancelled() { throw CancellationError() }
+            try await Task.sleep(nanoseconds: UInt64(max(0.05, min(1, date.timeIntervalSinceNow)) * 1_000_000_000))
+        }
+    }
+
+    /// Une seule annonce par pause, même si plusieurs requêtes attendent.
+    private func announce(_ date: Date) {
+        let isNew = lock.withLock { () -> Bool in
+            guard date.timeIntervalSince(announced) > 10 else { return false }
+            announced = date
+            return true
+        }
+        if isNew { onWait(date) }
     }
 
     private static func message(from data: Data) -> String {

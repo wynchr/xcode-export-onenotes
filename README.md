@@ -78,7 +78,7 @@ tags:
 
 - **Sections protégées par mot de passe** : l'API ne les lit pas. Elles sont signalées dans le journal.
 - **Encre et dessins manuscrits** : ils ne sont pas exportés, ou seulement sous forme d'image.
-- **Gros volumes** : l'app lit trois pages à la fois et télécharge leurs images en parallèle. Microsoft limite quand même le débit : l'app attend puis réessaie toute seule. Une section d'une quinzaine de pages et d'une quarantaine d'images prend environ 45 secondes.
+- **Gros volumes** : Microsoft accepte 120 requêtes par minute et 400 par heure et par utilisateur. Chaque page compte pour une requête, chaque image ou fichier joint aussi. L'app reste sous ces limites ; au-delà, elle se met en pause, affiche l'heure de reprise (⏳) et continue toute seule, sans perdre d'image. Une section de 15 pages et 40 images prend environ 45 secondes, mais un carnet de 2 000 pages et images demande environ 5 heures : mieux vaut l'exporter en plusieurs fois.
 - **Grosses bibliothèques SharePoint** : un carnet rangé dans une bibliothèque de plus de 5 000 éléments OneNote renvoie l'erreur 10008. C'est une limite de l'API Microsoft.
 - **Carnets visibles** : seuls les carnets de votre compte, dans votre OneDrive, sont listés.
 

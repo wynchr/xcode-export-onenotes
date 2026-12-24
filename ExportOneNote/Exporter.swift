@@ -54,6 +54,11 @@ final class Exporter {
         self.cancel = cancel
         self.log = log
         self.progress = progress
+        graph.isCancelled = { cancel.isCancelled }
+        graph.onWait = { date in
+            log("⏳ Limite de Microsoft atteinte (120 requêtes par minute, 400 par heure) : reprise automatique vers "
+                + date.formatted(date: .omitted, time: .shortened))
+        }
     }
 
     private let fm = FileManager.default
@@ -93,6 +98,7 @@ final class Exporter {
             switch listed[i] {
             case .success(let pages): work.append((job, pages))
             case .failure(let error):
+                if cancel.isCancelled { break }
                 log("⚠️ \(job.path.joined(separator: " / ")) : \(error.localizedDescription)")
                 summary.failed += 1
             case nil: break
@@ -171,6 +177,8 @@ final class Exporter {
                     } else {
                         fetched = try await fetch(page, title: title)
                     }
+                    // Annulé pendant la lecture : ne pas écrire une page à qui il manque des images.
+                    if cancel.isCancelled { break }
                     let written = try write(fetched, page: page, title: title, base: base, to: file,
                                                    depth: job.path.count + fileSubpath.count, path: job.path,
                                                    skipIfEmpty: hasSubpages)
@@ -189,6 +197,7 @@ final class Exporter {
                         log("   📂 " + fileSubpath.joined(separator: "/") + "/ (page sans contenu propre)")
                     }
                 } catch {
+                    if cancel.isCancelled { break }
                     summary.failed += 1
                     log("   ⚠️ \(title.isEmpty ? "Sans titre" : title) : \(error.localizedDescription)")
                 }
@@ -332,7 +341,7 @@ final class Exporter {
             for _ in 0..<3 { addNext() }
             for await (i, data, error) in group {
                 if let data { result[i] = data }
-                if let error { log("   ⚠️ \(title) : \(refs[i].name ?? "image") non téléchargé(e) (\(error))") }
+                if let error, !cancel.isCancelled { log("   ⚠️ \(title) : \(refs[i].name ?? "image") non téléchargé(e) (\(error))") }
                 addNext()
             }
         }
